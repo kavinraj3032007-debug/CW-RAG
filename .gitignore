@@ -1,0 +1,30 @@
+# Python & virtual environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & environment
+.env
+.streamlit/secrets.toml
+
+# Local uploads, chat history DB & generated vector store data
+uploads/*
+!uploads/.gitkeep
+vector_db/*
+!vector_db/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
