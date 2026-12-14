@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import streamlit as st
+from web_search import search_web
 
 from config import (
     DEFAULT_MODEL,
@@ -33,6 +34,47 @@ from conversation_store import (
 from groq_client import GroqChatClient, GroqClientError
 from rag_engine import RAGEngine
 from ui_theme import apply_sage_cream_theme
+def should_use_web_search(question: str) -> bool:
+    """Detect questions that need fresh or externally verifiable facts."""
+    q = question.lower()
+    search_terms = (
+        # Current / changing information
+        "current", "currently", "latest", "today", "right now",
+        "as of", "recent", "breaking", "news", "this week",
+        "this month", "live", "price", "weather", "2026", "2025",
+        # Entertainment / films / box office
+        "movie", "film", "release", "released", "release date",
+        "box office", "box-office", "collection", "collections",
+        "gross", "net collection", "opening day", "day 1", "day-wise",
+        "actor", "actress", "cast", "trailer", " ott ",
+        # Current office holders / organizations
+        "chief minister", "prime minister", "president", "governor",
+        "mayor", "minister", "ceo", "founder",
+    )
+    return any(term in q for term in search_terms)
+
+
+def get_web_context(question: str) -> tuple[str, list[dict[str, Any]]]:
+    """Fetch concise web results and format them for the LLM."""
+    try:
+        results = search_web(question) or []
+    except Exception as exc:
+        print(f"Web search failed: {exc}")
+        return "", []
+
+    if not results:
+        return "", []
+
+    context_parts = []
+    for i, result in enumerate(results, 1):
+        title = result.get("title") or "Untitled source"
+        content = (result.get("content") or "")[:1400]
+        url = result.get("url") or ""
+        context_parts.append(
+            f"Source {i}:\nTitle: {title}\nContent: {content}\nURL: {url}"
+        )
+
+    return "\n\n".join(context_parts), results
 
 st.set_page_config(
     page_title="Context Window & RAG Groq Chatbot",
@@ -258,6 +300,9 @@ def render_sources_expander(sources: list[dict[str, Any]]) -> None:
             st.markdown(f"**{idx}. {filename}{page_str}** — Similarity: `{score:.2f}`")
             if preview:
                 st.caption(preview)
+            source_url = src.get("url")
+            if source_url:
+                st.markdown(f"[Open web source]({source_url})")
 
 
 def main() -> None:
@@ -917,6 +962,76 @@ def main() -> None:
                 rag_chunks_count=prepared.rag_chunks_used,
             )
 
+            # Add live web evidence for questions whose answers may have changed.
+            web_context = ""
+            combined_context = ""
+            web_results: list[dict[str, Any]] = []
+
+            if should_use_web_search(cleaned_prompt):
+                with st.spinner("Checking current information on the web..."):
+                    web_context, web_results = get_web_context(cleaned_prompt)
+
+                # IMPORTANT FIX:
+                # Pass the actual search results into the prompt.
+                # Previously combined_context stayed empty, so Groq never
+                # received the retrieved web information.
+                combined_context = web_context
+
+                if combined_context:
+                    source_instruction = (
+                        "LIVE WEB SEARCH RESULTS ARE PROVIDED BELOW. "
+                        "For questions about current or changing facts, answer "
+                        "primarily from these search results, not from outdated "
+                        "memory or training data. Prefer official and reliable "
+                        "sources. If sources disagree, explain the disagreement. "
+                        "Do not invent facts, dates, names, figures, or update times. "
+                        "If a publication/update date is not present in the sources, "
+                        "do not make one up. If the sources do not support an answer, "
+                        "clearly say that the information could not be verified."
+                    )
+                else:
+                    source_instruction = (
+                        "A live web search was attempted, but no usable search "
+                        "results were returned. Do not pretend that live information "
+                        "was verified. For a current-fact question, clearly tell "
+                        "the user that the latest information could not be verified."
+                    )
+
+                web_instruction = (
+                    source_instruction
+                    + "\n\n"
+                    + "IMPORTANT ANSWER FORMAT: "
+                    + "For movie box office collection questions: "
+                    + "1. Show ONLY the total worldwide box office gross. "
+                    + "2. Do NOT show day-wise collection tables. "
+                    + "3. Do NOT show opening day, day 2, day 3 or daily breakdowns. "
+                    + "4. Do NOT list multiple daily amounts. "
+                    + "5. Clearly label the amount as Worldwide Gross. "
+                    + "6. Mention India Net separately only if the user explicitly asks. "
+                    + "7. Never invent or calculate a total from incomplete daily data. "
+                    + "8. If a verified total is unavailable, say 'Total collection not verified'. "
+                    + "9. Mention the source name and update date only if available. "
+                    + "\n\nFor all other questions, answer according to the user's request. "
+                    + "Keep answers concise and easy to understand."
+                    + "\n\nRETRIEVED WEB SOURCE MATERIAL:\n"
+                    + (combined_context or "No usable web search results were returned.")
+                )
+
+                web_system_message = {
+                    "role": "system",
+                    "content": web_instruction,
+                }
+
+                # Keep the app's existing system prompt first, then add this
+                # question-specific instruction before conversation messages.
+                insert_at = (
+                    1
+                    if prepared.final_messages
+                    and prepared.final_messages[0].get("role") == "system"
+                    else 0
+                )
+                prepared.final_messages.insert(insert_at, web_system_message)
+
             try:
                 client = GroqChatClient(api_key=active_config.groq_api_key)
                 if stream_enabled:
@@ -941,7 +1056,15 @@ def main() -> None:
                         )
                     st.markdown(assistant_reply)
 
-                sources_meta = prepared.retrieval_result.sources
+                sources_meta = list(prepared.retrieval_result.sources)
+                for web_item in web_results:
+                    sources_meta.append({
+                        "source": web_item.get("title") or "Web source",
+                        "page": None,
+                        "score": 0.0,
+                        "preview": (web_item.get("content") or "")[:500],
+                        "url": web_item.get("url") or "",
+                    })
                 render_sources_expander(sources_meta)
 
                 # Persist clean user + assistant turns to SQLite under active conversation ID.
