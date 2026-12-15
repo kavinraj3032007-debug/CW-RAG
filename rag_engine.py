@@ -22,8 +22,10 @@ from conversation_memory import (
 from conversation_store import DEFAULT_USER_ID
 from document_loader import DocumentLoadError, load_document
 from embedding_manager import EmbeddingError, EmbeddingManager
+from groq_client import format_live_web_prompt_section
 from text_chunker import ChunkingError, chunk_documents
 from vector_store import FaissVectorStore, RetrievedChunk, VectorStoreError
+from web_search import WebSearchResponse
 
 
 @dataclass
@@ -67,6 +69,8 @@ class PreparedChatRequest:
     global_memory_context: GlobalMemoryContext | None = None
     global_memories_used: int = 0
     historical_turns_used: int = 0
+    web_search_used: bool = False
+    web_results_count: int = 0
 
 
 class RAGEngine:
@@ -258,6 +262,7 @@ class RAGEngine:
         selected_chunks: Sequence[RetrievedChunk],
         allow_general_fallback: bool = False,
         has_global_memory: bool = False,
+        has_live_web: bool = False,
     ) -> str:
         """Build the clearly separated RAG grounding block prepended to the user question."""
         if not retrieval_result.has_knowledge_base:
@@ -271,8 +276,19 @@ class RAGEngine:
                 "Cite the source filename and page number where available. "
                 "If the excerpts do not contain enough information for part of the question, "
                 "state that clearly rather than assuming facts from the document "
-                "(personal user details should come from Global User Memory if available).\n\n"
+                "(for time-sensitive facts prioritize Live Internet Search Results; "
+                "for personal user details use Global User Memory if available).\n\n"
                 f"{formatted}\n\n"
+                "### User Question\n"
+            )
+
+        if has_live_web:
+            return (
+                "### Document Grounding Notice\n"
+                "Uploaded documents were checked, and no sufficiently relevant document excerpts "
+                "were retrieved for this current-information question. Do NOT claim the answer "
+                "comes from uploaded documents. Answer using the Live Internet Search Results "
+                "(and Global User Memory for personal context if relevant).\n\n"
                 "### User Question\n"
             )
 
@@ -329,8 +345,9 @@ class RAGEngine:
         user_id: str = DEFAULT_USER_ID,
         global_memory_top_k: int = 6,
         global_history_top_k: int = 4,
+        web_response: WebSearchResponse | None = None,
     ) -> PreparedChatRequest:
-        """Retrieve global memory + cross-chat history + RAG chunks within input budget."""
+        """Retrieve global memory + cross-chat history + RAG + web search within budget."""
         clean_query = (user_query or "").strip()
 
         global_ctx: GlobalMemoryContext | None = None
@@ -348,6 +365,7 @@ class RAGEngine:
             global_ctx
             and (global_ctx.user_memories or global_ctx.historical_turns)
         )
+        has_live_web = bool(web_response is not None)
 
         retrieval = self.retrieve(
             query=clean_query,
@@ -373,17 +391,27 @@ class RAGEngine:
             selected_chunks=selected_chunks,
             allow_general_fallback=allow_general_fallback,
             has_global_memory=has_global_memory,
+            has_live_web=has_live_web,
         )
 
-        # Build prioritized system prompt candidates so global memory fits within budget.
+        # Build prioritized system prompt candidates so global memory & web results fit budget.
         global_mem_text = global_ctx.formatted_global_memory if global_ctx else ""
         global_hist_text = global_ctx.formatted_historical_turns if global_ctx else ""
+        web_text = (
+            format_live_web_prompt_section(
+                web_response,
+                max_results_in_prompt=8,
+                max_raw_chars_per_source=700,
+            )
+            if web_response is not None
+            else ""
+        )
 
         def _join_sections(*parts: str) -> str:
             return "\n\n".join(p.strip() for p in parts if p and p.strip())
 
         effective_system_prompt = _join_sections(
-            system_prompt, global_mem_text, global_hist_text
+            system_prompt, global_mem_text, global_hist_text, web_text
         )
         used_global_memories = len(global_ctx.user_memories) if global_ctx else 0
         used_historical_turns = len(global_ctx.historical_turns) if global_ctx else 0
@@ -400,10 +428,39 @@ class RAGEngine:
             use_tiktoken=use_tiktoken,
         )
 
+        # If web results with raw excerpts push a smaller context window over budget,
+        # compact raw excerpts / source count cleanly before trimming global memory.
+        if not trim_result.can_send and web_response is not None:
+            for max_res, max_raw in ((5, 300), (3, 0), (2, 0)):
+                compact_web = format_live_web_prompt_section(
+                    web_response,
+                    max_results_in_prompt=max_res,
+                    max_raw_chars_per_source=max_raw,
+                )
+                candidate_sys = _join_sections(
+                    system_prompt, global_mem_text, global_hist_text, compact_web
+                )
+                candidate_trim = trim_conversation(
+                    messages=raw_messages,
+                    system_prompt=candidate_sys,
+                    model_context_limit=model_context_limit,
+                    reserved_output_tokens=reserved_output_tokens,
+                    safety_margin=safety_margin,
+                    rag_context=rag_prefix,
+                    model=model,
+                    encoder=encoder,
+                    use_tiktoken=use_tiktoken,
+                )
+                web_text = compact_web
+                effective_system_prompt = candidate_sys
+                trim_result = candidate_trim
+                if trim_result.can_send:
+                    break
+
         # If global memory + historical turns didn't fit together on a tight budget,
-        # degrade gracefully: keep global user memory first, then raw system prompt.
+        # degrade gracefully: keep global user memory + web results first, then raw system prompt.
         if not trim_result.can_send and global_hist_text:
-            candidate_sys = _join_sections(system_prompt, global_mem_text)
+            candidate_sys = _join_sections(system_prompt, global_mem_text, web_text)
             candidate_trim = trim_conversation(
                 messages=raw_messages,
                 system_prompt=candidate_sys,
@@ -421,7 +478,7 @@ class RAGEngine:
                 used_historical_turns = 0
 
         if not trim_result.can_send and global_mem_text and not selected_chunks:
-            candidate_sys = (system_prompt or "").strip()
+            candidate_sys = _join_sections(system_prompt, web_text)
             candidate_trim = trim_conversation(
                 messages=raw_messages,
                 system_prompt=candidate_sys,
@@ -462,6 +519,7 @@ class RAGEngine:
                 selected_chunks=selected_chunks,
                 allow_general_fallback=allow_general_fallback,
                 has_global_memory=has_global_memory,
+                has_live_web=has_live_web,
             )
             trim_result = trim_conversation(
                 messages=raw_messages,
@@ -664,4 +722,6 @@ class RAGEngine:
             global_memory_context=global_ctx,
             global_memories_used=used_global_memories,
             historical_turns_used=used_historical_turns,
+            web_search_used=bool(web_response and web_response.search_used),
+            web_results_count=len(web_response.results) if web_response else 0,
         )

@@ -7,7 +7,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 import streamlit as st
-from web_search import search_web
+from web_search import (
+    WebSearchResponse,
+    perform_live_web_search,
+    should_use_web_search,
+)
 
 from config import (
     DEFAULT_MODEL,
@@ -34,47 +38,6 @@ from conversation_store import (
 from groq_client import GroqChatClient, GroqClientError
 from rag_engine import RAGEngine
 from ui_theme import apply_sage_cream_theme
-def should_use_web_search(question: str) -> bool:
-    """Detect questions that need fresh or externally verifiable facts."""
-    q = question.lower()
-    search_terms = (
-        # Current / changing information
-        "current", "currently", "latest", "today", "right now",
-        "as of", "recent", "breaking", "news", "this week",
-        "this month", "live", "price", "weather", "2026", "2025",
-        # Entertainment / films / box office
-        "movie", "film", "release", "released", "release date",
-        "box office", "box-office", "collection", "collections",
-        "gross", "net collection", "opening day", "day 1", "day-wise",
-        "actor", "actress", "cast", "trailer", " ott ",
-        # Current office holders / organizations
-        "chief minister", "prime minister", "president", "governor",
-        "mayor", "minister", "ceo", "founder",
-    )
-    return any(term in q for term in search_terms)
-
-
-def get_web_context(question: str) -> tuple[str, list[dict[str, Any]]]:
-    """Fetch concise web results and format them for the LLM."""
-    try:
-        results = search_web(question) or []
-    except Exception as exc:
-        print(f"Web search failed: {exc}")
-        return "", []
-
-    if not results:
-        return "", []
-
-    context_parts = []
-    for i, result in enumerate(results, 1):
-        title = result.get("title") or "Untitled source"
-        content = (result.get("content") or "")[:1400]
-        url = result.get("url") or ""
-        context_parts.append(
-            f"Source {i}:\nTitle: {title}\nContent: {content}\nURL: {url}"
-        )
-
-    return "\n\n".join(context_parts), results
 
 st.set_page_config(
     page_title="Context Window & RAG Groq Chatbot",
@@ -205,13 +168,16 @@ def format_chat_as_txt(
         lines.append(f"[{role}]")
         lines.append(content)
         meta = metadata_list[idx] if idx < len(metadata_list) else {}
-        sources = meta.get("sources") or []
+        sources = [
+            s for s in (meta.get("sources") or []) if s.get("kind") != "web_meta"
+        ]
         if sources:
             lines.append("Sources:")
             for src in sources:
                 page = f", Page {src['page']}" if src.get("page") is not None else ""
+                url_part = f" | {src['url']}" if src.get("url") else ""
                 lines.append(
-                    f"  - {src.get('source', 'Document')}{page} (score: {src.get('score', 0):.2f})"
+                    f"  - {src.get('source', 'Document')}{page} (score: {src.get('score', 0):.2f}){url_part}"
                 )
         lines.append("")
     return "\n".join(lines)
@@ -286,23 +252,114 @@ def compute_idle_context_stats(
     )
 
 
+def build_web_sources_metadata(web_response: WebSearchResponse | None) -> list[dict[str, Any]]:
+    """Serialize live search metadata and results for UI rendering and DB persistence."""
+    if web_response is None or not (web_response.search_used or web_response.status == "unconfigured"):
+        return []
+
+    items: list[dict[str, Any]] = [
+        {
+            "kind": "web_meta",
+            "search_performed_at": web_response.search_performed_at,
+            "result_count": len(web_response.results),
+            "search_type": web_response.search_type,
+            "time_range": web_response.time_range,
+            "status": web_response.status,
+            "error": web_response.error,
+        }
+    ]
+    for item in web_response.results:
+        items.append(
+            {
+                "kind": "web",
+                "source": item.title,
+                "domain": item.domain,
+                "url": item.url,
+                "preview": item.content[:500],
+                "published_date": item.published_date,
+                "score": item.score,
+                "is_authoritative": item.is_authoritative,
+            }
+        )
+    return items
+
+
 def render_sources_expander(sources: list[dict[str, Any]]) -> None:
-    """Render retrieved RAG source citations under an assistant message."""
+    """Render retrieved RAG source citations and Live Web Sources cards."""
     if not sources:
         return
-    with st.expander(f"Retrieved sources ({len(sources)})", expanded=False):
-        for idx, src in enumerate(sources, start=1):
-            filename = src.get("source", "Document")
-            page = src.get("page")
-            page_str = f" · Page {page}" if page is not None else ""
-            score = src.get("score", 0.0)
-            preview = src.get("preview", "")
-            st.markdown(f"**{idx}. {filename}{page_str}** — Similarity: `{score:.2f}`")
-            if preview:
-                st.caption(preview)
-            source_url = src.get("url")
-            if source_url:
-                st.markdown(f"[Open web source]({source_url})")
+
+    doc_sources = [
+        s for s in sources if s.get("kind") not in {"web", "web_meta"}
+    ]
+    web_meta_list = [s for s in sources if s.get("kind") == "web_meta"]
+    web_sources = [s for s in sources if s.get("kind") == "web"]
+
+    if doc_sources:
+        with st.expander(f"Retrieved sources ({len(doc_sources)})", expanded=False):
+            for idx, src in enumerate(doc_sources, start=1):
+                filename = src.get("source", "Document")
+                page = src.get("page")
+                page_str = f" · Page {page}" if page is not None else ""
+                score = src.get("score", 0.0)
+                preview = src.get("preview", "")
+                st.markdown(f"**{idx}. {filename}{page_str}** — Similarity: `{score:.2f}`")
+                if preview:
+                    st.caption(preview)
+                source_url = src.get("url")
+                if source_url:
+                    st.markdown(f"[Open web source]({source_url})")
+
+    if web_meta_list or web_sources:
+        meta = web_meta_list[0] if web_meta_list else {}
+        status = meta.get("status", "success" if web_sources else "empty")
+        search_type = meta.get("search_type", "general")
+        performed_at = meta.get("search_performed_at", "")
+        result_count = meta.get("result_count", len(web_sources))
+
+        st.caption(
+            f"🌐 Web search indicator: **{status.upper()}** · "
+            f"Type: `{search_type}` · Results: `{result_count}`"
+            + (f" · {performed_at}" if performed_at else "")
+        )
+
+        with st.expander("🌐 Live Web Sources", expanded=False):
+            if meta:
+                st.markdown("**Search Information**")
+                info_col1, info_col2, info_col3, info_col4 = st.columns(4)
+                info_col1.caption(f"**Performed:** {performed_at or 'N/A'}")
+                info_col2.caption(f"**Results:** {result_count}")
+                info_col3.caption(f"**Search type:** {search_type}")
+                info_col4.caption(f"**Status:** {status}")
+                if meta.get("error"):
+                    st.warning(meta["error"])
+
+            if web_sources:
+                st.markdown("**Live Search Results**")
+                for idx, src in enumerate(web_sources, start=1):
+                    title = src.get("source") or "Web Source"
+                    domain = src.get("domain") or "Unknown domain"
+                    pub_date = src.get("published_date") or "Not provided"
+                    score = src.get("score")
+                    preview = src.get("preview") or ""
+                    url = src.get("url") or ""
+                    auth_label = " · Authoritative" if src.get("is_authoritative") else ""
+
+                    with st.container(border=True):
+                        st.markdown(f"**{idx}. {title}**")
+                        score_str = (
+                            f" · Relevance: `{float(score):.2f}`"
+                            if score is not None
+                            else ""
+                        )
+                        st.caption(
+                            f"Website: `{domain}`{auth_label} · "
+                            f"Published: `{pub_date}`{score_str}"
+                        )
+                        if preview:
+                            st.write(preview)
+                        if url:
+                            st.markdown(f"[{url}]({url})")
 
 
 def main() -> None:
@@ -699,6 +756,7 @@ def main() -> None:
         # Build active runtime configuration and validate
         active_config = AppConfig(
             groq_api_key=base_config.groq_api_key,
+            tavily_api_key=base_config.tavily_api_key,
             groq_model=selected_model,
             manual_context_limit=manual_context_limit,
             conservative_context_limit=base_config.conservative_context_limit,
@@ -740,6 +798,8 @@ def main() -> None:
                     st.caption(
                         f"Global cross-chat memory: {stored_mem_count} stored user fact(s) active across all chats."
                     )
+                tavily_state = "Configured" if active_config.is_tavily_configured else "Missing TAVILY_API_KEY"
+                st.caption(f"Live web search (Tavily): **{tavily_state}**")
 
                 st.progress(
                     stats.usage_ratio,
@@ -907,6 +967,37 @@ def main() -> None:
         ]
 
         with st.chat_message("assistant"):
+            web_response: WebSearchResponse | None = None
+            if should_use_web_search(cleaned_prompt):
+                with st.status("🔍 Searching the web...", expanded=True) as web_status:
+                    web_status.write("🔍 Searching the web...")
+                    web_status.write("🌐 Retrieving live information...")
+                    web_response = perform_live_web_search(
+                        cleaned_prompt,
+                        api_key=active_config.tavily_api_key,
+                    )
+                    web_status.write("📄 Analyzing search results...")
+                    if web_response.status == "success":
+                        web_status.write("✅ Preparing your answer...")
+                        web_status.update(
+                            label=(
+                                f"✅ Retrieved {len(web_response.results)} live web source(s) "
+                                f"({web_response.search_type})"
+                            ),
+                            state="complete",
+                            expanded=False,
+                        )
+                    else:
+                        web_status.update(
+                            label="⚠️ Live web search issue",
+                            state="error",
+                            expanded=True,
+                        )
+                        st.warning(
+                            web_response.error
+                            or "Live web search did not return usable results."
+                        )
+
             status_placeholder = st.empty()
             try:
                 def _rag_status(msg: str) -> None:
@@ -930,6 +1021,7 @@ def main() -> None:
                     global_memory_manager=global_memory_manager,
                     active_conversation_id=active_conv.id,
                     user_id=DEFAULT_USER_ID,
+                    web_response=web_response,
                 )
             except Exception as exc:
                 status_placeholder.empty()
@@ -962,76 +1054,6 @@ def main() -> None:
                 rag_chunks_count=prepared.rag_chunks_used,
             )
 
-            # Add live web evidence for questions whose answers may have changed.
-            web_context = ""
-            combined_context = ""
-            web_results: list[dict[str, Any]] = []
-
-            if should_use_web_search(cleaned_prompt):
-                with st.spinner("Checking current information on the web..."):
-                    web_context, web_results = get_web_context(cleaned_prompt)
-
-                # IMPORTANT FIX:
-                # Pass the actual search results into the prompt.
-                # Previously combined_context stayed empty, so Groq never
-                # received the retrieved web information.
-                combined_context = web_context
-
-                if combined_context:
-                    source_instruction = (
-                        "LIVE WEB SEARCH RESULTS ARE PROVIDED BELOW. "
-                        "For questions about current or changing facts, answer "
-                        "primarily from these search results, not from outdated "
-                        "memory or training data. Prefer official and reliable "
-                        "sources. If sources disagree, explain the disagreement. "
-                        "Do not invent facts, dates, names, figures, or update times. "
-                        "If a publication/update date is not present in the sources, "
-                        "do not make one up. If the sources do not support an answer, "
-                        "clearly say that the information could not be verified."
-                    )
-                else:
-                    source_instruction = (
-                        "A live web search was attempted, but no usable search "
-                        "results were returned. Do not pretend that live information "
-                        "was verified. For a current-fact question, clearly tell "
-                        "the user that the latest information could not be verified."
-                    )
-
-                web_instruction = (
-                    source_instruction
-                    + "\n\n"
-                    + "IMPORTANT ANSWER FORMAT: "
-                    + "For movie box office collection questions: "
-                    + "1. Show ONLY the total worldwide box office gross. "
-                    + "2. Do NOT show day-wise collection tables. "
-                    + "3. Do NOT show opening day, day 2, day 3 or daily breakdowns. "
-                    + "4. Do NOT list multiple daily amounts. "
-                    + "5. Clearly label the amount as Worldwide Gross. "
-                    + "6. Mention India Net separately only if the user explicitly asks. "
-                    + "7. Never invent or calculate a total from incomplete daily data. "
-                    + "8. If a verified total is unavailable, say 'Total collection not verified'. "
-                    + "9. Mention the source name and update date only if available. "
-                    + "\n\nFor all other questions, answer according to the user's request. "
-                    + "Keep answers concise and easy to understand."
-                    + "\n\nRETRIEVED WEB SOURCE MATERIAL:\n"
-                    + (combined_context or "No usable web search results were returned.")
-                )
-
-                web_system_message = {
-                    "role": "system",
-                    "content": web_instruction,
-                }
-
-                # Keep the app's existing system prompt first, then add this
-                # question-specific instruction before conversation messages.
-                insert_at = (
-                    1
-                    if prepared.final_messages
-                    and prepared.final_messages[0].get("role") == "system"
-                    else 0
-                )
-                prepared.final_messages.insert(insert_at, web_system_message)
-
             try:
                 client = GroqChatClient(api_key=active_config.groq_api_key)
                 if stream_enabled:
@@ -1057,14 +1079,7 @@ def main() -> None:
                     st.markdown(assistant_reply)
 
                 sources_meta = list(prepared.retrieval_result.sources)
-                for web_item in web_results:
-                    sources_meta.append({
-                        "source": web_item.get("title") or "Web source",
-                        "page": None,
-                        "score": 0.0,
-                        "preview": (web_item.get("content") or "")[:500],
-                        "url": web_item.get("url") or "",
-                    })
+                sources_meta.extend(build_web_sources_metadata(web_response))
                 render_sources_expander(sources_meta)
 
                 # Persist clean user + assistant turns to SQLite under active conversation ID.

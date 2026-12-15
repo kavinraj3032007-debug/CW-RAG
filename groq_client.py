@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterator, Sequence
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
+
+if TYPE_CHECKING:
+    from web_search import WebSearchResponse
 
 from groq import (
     APIConnectionError,
@@ -231,3 +235,64 @@ class GroqChatClient:
                     yield str(content)
         except Exception as exc:
             raise self._translate_exception(exc, model=model) from exc
+
+
+def format_live_web_prompt_section(
+    web_response: WebSearchResponse,
+    max_results_in_prompt: int = 8,
+    max_raw_chars_per_source: int = 700,
+) -> str:
+    """Format fresh Tavily search results, dates, and URLs for Groq grounding."""
+    current_date = web_response.current_date_str or datetime.now().strftime("%B %d, %Y")
+    performed_at = web_response.search_performed_at or datetime.now().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    if web_response.status in {"error", "unconfigured", "empty"} or not web_response.results:
+        reason = web_response.error or "No usable live web search results were retrieved."
+        return (
+            f"### Live Internet Search Status (Current Date: {current_date})\n"
+            f"A live web search was required for this question, but live results could not be retrieved.\n"
+            f"Reason: {reason}\n"
+            "Instructions:\n"
+            "- Clearly inform the user that live internet information could not be retrieved right now.\n"
+            "- Do NOT pretend that live information was verified, and do NOT invent facts, dates, or source URLs.\n"
+            "- Do not present outdated training data as current without explicitly warning it may be outdated."
+        )
+
+    lines: list[str] = [
+        f"### Live Internet Search Results (Current Date: {current_date})",
+        f"Search Performed: {performed_at} | Search Type: {web_response.search_type} | Results: {len(web_response.results)}",
+        "Instructions:",
+        "- Prioritize these fresh web search results over outdated training knowledge, old conversation memory, or uploaded document RAG when answering time-sensitive or current-fact questions.",
+        "- Still preserve personal user context from Global User Memory when relevant.",
+        "- Prefer official government domains (.gov, .gov.in, .nic.in) and trusted news/official documentation.",
+        "- Mention the relevant date/publication date and cite source names with clickable markdown URLs where available.",
+        "- Never invent facts, publication dates, figures, or URLs. If sources disagree, explain the disagreement clearly.",
+        "- Clearly distinguish historical facts from current status.",
+    ]
+
+    if web_response.tavily_answer:
+        lines.append(f"\nTavily Search Summary:\n{web_response.tavily_answer}")
+
+    selected = web_response.results[: max(1, int(max_results_in_prompt))]
+    for idx, item in enumerate(selected, start=1):
+        auth_tag = " [Authoritative/Official]" if item.is_authoritative else ""
+        pub = item.published_date or "Not provided"
+        block = [
+            f"\n[Web Source {idx}{auth_tag}]",
+            f"Title: {item.title}",
+            f"Domain: {item.domain}",
+            f"Publication Date: {pub}",
+            f"URL: {item.url}",
+            f"Relevance Score: {item.score:.2f}",
+            f"Summary: {item.content}",
+        ]
+        if item.raw_content and max_raw_chars_per_source > 0:
+            raw_excerpt = " ".join(item.raw_content.split())
+            if len(raw_excerpt) > max_raw_chars_per_source:
+                raw_excerpt = raw_excerpt[: max_raw_chars_per_source - 3].rstrip() + "..."
+            block.append(f"Detailed Website Content: {raw_excerpt}")
+        lines.extend(block)
+
+    return "\n".join(lines)

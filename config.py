@@ -18,7 +18,9 @@ CHAT_DB_PATH = BASE_DIR / "chat_history.db"
 PLACEHOLDER_API_KEYS = {
     "",
     "your_groq_api_key_here",
+    "your_tavily_api_key_here",
     "gsk_your_key_here",
+    "tvly-your_key_here",
     "replace_me",
 }
 
@@ -135,6 +137,7 @@ class AppConfig:
     """Application runtime configuration with secret-safe representation."""
 
     groq_api_key: str = field(default="", repr=False)
+    tavily_api_key: str = field(default="", repr=False)
     groq_model: str = DEFAULT_MODEL
     manual_context_limit: int | None = None
     conservative_context_limit: int = DEFAULT_CONSERVATIVE_CONTEXT_LIMIT
@@ -151,6 +154,7 @@ class AppConfig:
 
     def __post_init__(self) -> None:
         self.groq_api_key = (self.groq_api_key or "").strip()
+        self.tavily_api_key = (self.tavily_api_key or "").strip()
         self.groq_model = (self.groq_model or "").strip()
 
     @property
@@ -159,6 +163,14 @@ class AppConfig:
         return bool(
             self.groq_api_key
             and self.groq_api_key.lower() not in PLACEHOLDER_API_KEYS
+        )
+
+    @property
+    def is_tavily_configured(self) -> bool:
+        """Return True when a non-placeholder Tavily API key is present."""
+        return bool(
+            self.tavily_api_key
+            and self.tavily_api_key.lower() not in PLACEHOLDER_API_KEYS
         )
 
     @property
@@ -247,6 +259,7 @@ class AppConfig:
         limit_info = self.context_limit_info
         return {
             "api_key_configured": self.is_api_key_configured,
+            "tavily_configured": self.is_tavily_configured,
             "groq_model": self.groq_model,
             "context_limit": limit_info.limit,
             "context_limit_source": limit_info.source,
@@ -309,6 +322,7 @@ def load_config(
 
     config = AppConfig(
         groq_api_key=os.getenv("GROQ_API_KEY", ""),
+        tavily_api_key=os.getenv("TAVILY_API_KEY", ""),
         groq_model=os.getenv("GROQ_MODEL", DEFAULT_MODEL) or DEFAULT_MODEL,
         manual_context_limit=_parse_optional_int_env("GROQ_CONTEXT_LIMIT"),
         conservative_context_limit=_parse_int_env(
