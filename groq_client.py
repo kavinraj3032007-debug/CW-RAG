@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 if TYPE_CHECKING:
+    from url_reader import UrlReadResponse
     from web_search import WebSearchResponse
 
 from groq import (
@@ -296,3 +297,53 @@ def format_live_web_prompt_section(
         lines.extend(block)
 
     return "\n".join(lines)
+
+
+def format_url_prompt_section(
+    url_response: UrlReadResponse,
+    max_chars: int = 12000,
+) -> str:
+    """Format extracted webpage/PDF content for strictly grounded Groq explanation."""
+    target_url = url_response.normalized_url or url_response.url
+
+    if not url_response.success or not url_response.content.strip():
+        reason = url_response.error or "No readable content could be extracted from the URL."
+        return (
+            "### Webpage / URL Extraction Status\n"
+            f"Target URL: {target_url}\n"
+            "Status: EXTRACTION FAILED\n"
+            f"Reason: {reason}\n"
+            "Strict Instructions:\n"
+            "- Inform the user clearly that the webpage could not be read and state the exact reason above.\n"
+            "- Do NOT invent, guess, or fabricate any webpage content, summary, or details."
+        )
+
+    body = url_response.content.strip()
+    if len(body) > max_chars:
+        body = body[: max_chars - 3].rstrip() + "..."
+
+    headings_str = (
+        ", ".join(url_response.headings[:15])
+        if url_response.headings
+        else "None detected"
+    )
+    source_note = (
+        "Loaded from conversation URL memory (previously fetched in this chat)"
+        if url_response.is_from_memory
+        else f"Fetched live ({url_response.fetched_at})"
+    )
+
+    return (
+        "### Extracted Webpage / Document URL Content\n"
+        f"Source URL: {target_url}\n"
+        f"Page Title: {url_response.title or 'Untitled'}\n"
+        f"Content Type: {url_response.content_type} | Extraction Method: {url_response.extraction_method}\n"
+        f"Retrieval Status: {source_note}\n"
+        f"Key Headings: {headings_str}\n\n"
+        "Strict Instructions:\n"
+        "- Answer the user's question using ONLY the extracted URL content provided below.\n"
+        "- Provide a clear summary, key takeaways, or detailed explanation matching what the user asked.\n"
+        "- Always cite and display the exact Source URL in your response.\n"
+        "- If the user asks about something not present in the extracted content, state clearly that it is not mentioned on the webpage.\n\n"
+        f"Extracted Content:\n{body}"
+    )

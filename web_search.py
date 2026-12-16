@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from dotenv import load_dotenv
 from tavily import TavilyClient
@@ -53,7 +54,7 @@ AUTHORITATIVE_DOMAINS = {
     "blog.google",
     "deepmind.google",
     "ai.meta.com",
-    "groq.com",
+    "ai.google.dev",
     "wikipedia.org",
     "en.wikipedia.org",
 }
@@ -65,6 +66,7 @@ NEWS_TOPIC_TERMS = (
     "headlines",
     "today's",
     "today",
+    "yesterday",
     "this week",
     "this month",
     "announcement",
@@ -90,14 +92,24 @@ NEWS_TOPIC_TERMS = (
     "breakthrough",
     "recent event",
     "recent events",
+    "current affairs",
 )
 
 LIVE_PHRASE_TRIGGERS = (
-    "current",
+    "current affairs",
+    "current price",
+    "current rate",
+    "current status",
+    "current version",
+    "current ceo",
+    "current president",
+    "current prime minister",
+    "current chief minister",
     "currently",
     "latest",
     "today",
     "today's",
+    "yesterday",
     "right now",
     "as of",
     "recent",
@@ -111,6 +123,7 @@ LIVE_PHRASE_TRIGGERS = (
     "price",
     "weather",
     "forecast",
+    "trending",
     "2025",
     "2026",
     "2027",
@@ -145,8 +158,6 @@ LIVE_PHRASE_TRIGGERS = (
     "match result",
     "who won",
     "box office",
-    "collection",
-    "collections",
     "scientific development",
     "scientific developments",
     "technology update",
@@ -154,6 +165,17 @@ LIVE_PHRASE_TRIGGERS = (
     "tech updates",
     "announcement",
     "announcements",
+)
+
+NON_LIVE_TECHNICAL_EXCLUSIONS = (
+    "electric current",
+    "alternating current",
+    "direct current",
+    "current flow",
+    "current density",
+    "current loop",
+    "ocean current",
+    "eddy current",
 )
 
 EDUCATIONAL_CONCEPT_PREFIXES = (
@@ -192,7 +214,7 @@ class SearchParams:
 
     topic: str  # "general" or "news"
     search_depth: str = "advanced"
-    max_results: int = 10
+    max_results: int = 8
     include_answer: bool = True
     include_raw_content: bool = True
     time_range: str | None = None
@@ -213,7 +235,7 @@ class WebSearchResultItem:
     is_authoritative: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary compatible with legacy callers and UI metadata."""
+        """Convert to dictionary compatible with callers and UI metadata."""
         return {
             "title": self.title,
             "domain": self.domain,
@@ -251,12 +273,17 @@ def _sanitize_secret(text: str, secret: str) -> str:
     return msg
 
 
-def _is_valid_http_url(url: str) -> bool:
+def _canonicalize_url(url: str) -> str:
     try:
         parsed = urlparse((url or "").strip())
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return ""
+        clean_path = parsed.path.rstrip("/") or "/"
+        return urlunparse(
+            (parsed.scheme.lower(), parsed.netloc.lower(), clean_path, "", parsed.query, "")
+        )
     except Exception:
-        return False
+        return ""
 
 
 def _extract_domain(url: str) -> str:
@@ -279,12 +306,14 @@ def _is_authoritative_domain(domain: str) -> bool:
 
 
 def should_use_web_search(question: str) -> bool:
-    """Detect whether a user question requires live internet search."""
+    """Detect whether a user question genuinely requires live internet search."""
     q = " ".join((question or "").lower().split())
     if not q:
         return False
 
-    # Personal memory recall questions should stay on conversation memory, not web search.
+    if any(excl in q for excl in NON_LIVE_TECHNICAL_EXCLUSIONS):
+        return False
+
     if any(cue in q for cue in PERSONAL_MEMORY_CUES) and not any(
         t in q for t in ("news", "weather", "stock", "chief minister", "prime minister")
     ):
@@ -299,7 +328,6 @@ def should_use_web_search(question: str) -> bool:
     if has_live_trigger:
         return True
 
-    # Timeless educational/conceptual questions do not trigger unnecessary web search.
     if any(q.startswith(prefix) for prefix in EDUCATIONAL_CONCEPT_PREFIXES):
         return False
 
@@ -308,10 +336,10 @@ def should_use_web_search(question: str) -> bool:
 
 def classify_search_parameters(
     question: str,
-    max_results: int = 10,
+    max_results: int = 8,
     include_raw_content: bool = True,
 ) -> SearchParams:
-    """Choose Tavily search parameters without applying restrictive dates to office/policy queries."""
+    """Choose Tavily search parameters tuned for current-affairs vs official office queries."""
     q = " ".join((question or "").lower().split())
 
     is_office_or_policy_or_version = any(
@@ -341,10 +369,19 @@ def classify_search_parameters(
     if is_news_query:
         time_range: str | None = "week"
         days: int | None = 7
-        if any(w in q for w in ("today", "today's", "right now", "breaking")):
+        if any(w in q for w in ("today", "today's", "yesterday", "right now", "breaking")):
             time_range = "day"
             days = 3
-        elif any(w in q for w in ("this month", "job notification", "job notifications", "recruitment", "vacancy")):
+        elif any(
+            w in q
+            for w in (
+                "this month",
+                "job notification",
+                "job notifications",
+                "recruitment",
+                "vacancy",
+            )
+        ):
             time_range = "month"
             days = 30
         elif "this year" in q:
@@ -361,8 +398,6 @@ def classify_search_parameters(
             days=days,
         )
 
-    # For office holders, policies, schemes, software versions: use general advanced search
-    # with NO restrictive date filter so authoritative official pages are retrieved.
     return SearchParams(
         topic="general",
         search_depth="advanced",
@@ -384,27 +419,46 @@ def _resolve_tavily_api_key(explicit_key: str | None = None) -> str:
     return (os.getenv("TAVILY_API_KEY") or "").strip()
 
 
-def _parse_tavily_results(raw_response: Mapping[str, Any] | dict[str, Any]) -> tuple[list[WebSearchResultItem], str]:
+def _parse_tavily_results(
+    raw_response: Mapping[str, Any] | dict[str, Any],
+) -> tuple[list[WebSearchResultItem], str]:
+    """Extract, deduplicate (by canonical URL, title, and snippet), and rank web results."""
     answer = str(raw_response.get("answer") or "").strip()
     parsed_items: list[WebSearchResultItem] = []
     seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    seen_snippets: set[str] = set()
 
     for item in raw_response.get("results", []) or []:
-        url = str(item.get("url") or "").strip()
-        if not _is_valid_http_url(url) or url in seen_urls:
+        raw_url = str(item.get("url") or "").strip()
+        canonical_url = _canonicalize_url(raw_url)
+        if not canonical_url or canonical_url in seen_urls:
             continue
 
         content = " ".join(str(item.get("content") or "").strip().split())
         raw_content = str(item.get("raw_content") or "").strip()
-        if len(raw_content) > 2500:
-            raw_content = raw_content[:2497].rstrip() + "..."
+        if len(raw_content) > 1800:
+            raw_content = raw_content[:1797].rstrip() + "..."
 
         if not content and not raw_content:
             continue
 
-        seen_urls.add(url)
-        domain = _extract_domain(url)
+        domain = _extract_domain(raw_url)
         title = " ".join(str(item.get("title") or "").strip().split()) or domain or "Web Source"
+
+        norm_title = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+        norm_snippet = re.sub(r"[^a-z0-9]+", " ", content[:160].lower()).strip()
+        if (norm_title and norm_title in seen_titles) or (
+            norm_snippet and len(norm_snippet) > 40 and norm_snippet in seen_snippets
+        ):
+            continue
+
+        seen_urls.add(canonical_url)
+        if norm_title:
+            seen_titles.add(norm_title)
+        if norm_snippet:
+            seen_snippets.add(norm_snippet)
+
         pub_raw = item.get("published_date") or item.get("publishedDate")
         published_date = str(pub_raw).strip() if pub_raw else None
 
@@ -417,7 +471,7 @@ def _parse_tavily_results(raw_response: Mapping[str, Any] | dict[str, Any]) -> t
             WebSearchResultItem(
                 title=title,
                 domain=domain,
-                url=url,
+                url=raw_url,
                 content=content or raw_content[:400],
                 raw_content=raw_content,
                 published_date=published_date,
@@ -426,7 +480,6 @@ def _parse_tavily_results(raw_response: Mapping[str, Any] | dict[str, Any]) -> t
             )
         )
 
-    # Sort authoritative government/trusted domains first among high-relevance matches.
     parsed_items.sort(
         key=lambda r: (
             1 if r.is_authoritative else 0,
@@ -474,11 +527,11 @@ def perform_live_web_search(
     query: str,
     api_key: str | None = None,
     client: Any | None = None,
-    max_results: int = 10,
+    max_results: int = 8,
     include_raw_content: bool = True,
     timeout: float = 30.0,
 ) -> WebSearchResponse:
-    """Execute a live Tavily search with smart parameters, validation, and retry."""
+    """Execute a live Tavily search with deduplication, validation, and retry."""
     now = datetime.now()
     current_date_str = now.strftime("%B %d, %Y")
     performed_at = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -532,7 +585,6 @@ def perform_live_web_search(
         items, tavily_answer = _parse_tavily_results(raw_resp or {})
         refined_used = False
 
-        # Retry once with a refined query if initial search yielded no valid results.
         if not items:
             refined_query = _build_refined_query(clean_query, params)
             executed_queries.append(refined_query)

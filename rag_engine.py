@@ -1,4 +1,4 @@
-"""End-to-end RAG workflow integrated with context-window budgeting."""
+"""End-to-end ChromaDB RAG workflow integrated with query routing and token budgeting."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Sequence
 
+from config import DEFAULT_CHROMA_COLLECTION, VECTOR_DB_DIR
 from context_manager import (
     TrimResult,
     count_total_tokens,
@@ -22,9 +23,11 @@ from conversation_memory import (
 from conversation_store import DEFAULT_USER_ID
 from document_loader import DocumentLoadError, load_document
 from embedding_manager import EmbeddingError, EmbeddingManager
-from groq_client import format_live_web_prompt_section
+from gemini_client import format_live_web_prompt_section, format_url_prompt_section
+from query_router import QueryRouteDecision
 from text_chunker import ChunkingError, chunk_documents
-from vector_store import FaissVectorStore, RetrievedChunk, VectorStoreError
+from url_reader import UrlReadResponse
+from vector_store import ChromaVectorStore, RetrievedChunk, VectorStoreError
 from web_search import WebSearchResponse
 
 
@@ -40,7 +43,7 @@ class IngestionReport:
 
 @dataclass
 class RetrievalResult:
-    """Result of querying the vector store for relevant document chunks."""
+    """Result of querying the ChromaDB collection for relevant document chunks."""
 
     has_knowledge_base: bool
     has_relevant_context: bool
@@ -48,11 +51,12 @@ class RetrievalResult:
     formatted_context: str
     sources: list[dict[str, Any]]
     best_score: float | None = None
+    rag_skipped: bool = False
 
 
 @dataclass
 class PreparedChatRequest:
-    """Budget-verified chat request ready for Groq plus dashboard telemetry."""
+    """Budget-verified chat request ready for Gemini plus dashboard telemetry."""
 
     final_messages: list[dict[str, str]]
     retained_history: list[dict[str, str]]
@@ -74,23 +78,28 @@ class PreparedChatRequest:
 
 
 class RAGEngine:
-    """Coordinates document ingestion, FAISS retrieval, and budget-aware prompting."""
+    """Coordinates document ingestion, ChromaDB retrieval, and budget-aware prompting."""
 
     def __init__(
         self,
         embedding_manager: EmbeddingManager | None = None,
-        vector_store: FaissVectorStore | None = None,
+        vector_store: ChromaVectorStore | None = None,
+        collection_name: str = DEFAULT_CHROMA_COLLECTION,
+        persist_directory: str | Path | None = VECTOR_DB_DIR,
     ) -> None:
         self.embedding_manager = embedding_manager or EmbeddingManager()
-        self.vector_store = vector_store or FaissVectorStore()
+        self.vector_store = vector_store or ChromaVectorStore(
+            collection_name=collection_name,
+            persist_directory=persist_directory,
+        )
 
     @property
     def has_documents(self) -> bool:
-        """Return True if at least one document chunk is indexed."""
+        """Return True if at least one document chunk is indexed in ChromaDB."""
         return not self.vector_store.is_empty
 
     def clear_knowledge_base(self) -> None:
-        """Clear all indexed documents and vectors from the current session store."""
+        """Clear all indexed documents and vectors from ChromaDB."""
         self.vector_store.clear()
 
     def get_indexed_documents(self) -> dict[str, int]:
@@ -105,7 +114,7 @@ class RAGEngine:
         replace_existing: bool = True,
         status_callback: Callable[[str], None] | None = None,
     ) -> IngestionReport:
-        """Extract, chunk, embed, and index uploaded documents into FAISS."""
+        """Extract, chunk, embed, and index uploaded documents into ChromaDB."""
         report = IngestionReport()
         if not files:
             return report
@@ -214,7 +223,7 @@ class RAGEngine:
         min_score: float = 0.20,
         status_callback: Callable[[str], None] | None = None,
     ) -> RetrievalResult:
-        """Embed the user question and retrieve top-k relevant chunks from FAISS."""
+        """Embed the user question and retrieve top-k relevant chunks from ChromaDB."""
         if self.vector_store.is_empty:
             return RetrievalResult(
                 has_knowledge_base=False,
@@ -260,65 +269,50 @@ class RAGEngine:
     def _build_rag_prefix(
         retrieval_result: RetrievalResult,
         selected_chunks: Sequence[RetrievedChunk],
+        rag_requested: bool,
         allow_general_fallback: bool = False,
-        has_global_memory: bool = False,
         has_live_web: bool = False,
     ) -> str:
-        """Build the clearly separated RAG grounding block prepended to the user question."""
-        if not retrieval_result.has_knowledge_base:
+        """Build document grounding context ONLY when RAG was intentionally requested."""
+        if not rag_requested or retrieval_result.rag_skipped:
             return ""
+
+        if not retrieval_result.has_knowledge_base:
+            return (
+                "### Document Grounding Notice\n"
+                "The user asked about uploaded documents, but no documents are currently indexed "
+                "in ChromaDB. Politely inform the user that no document has been uploaded yet and "
+                "invite them to upload a PDF, TXT, or DOCX file in the sidebar.\n\n"
+                "### User Question\n"
+            )
 
         if selected_chunks:
             formatted = RAGEngine.format_chunks(selected_chunks)
             return (
-                "### Retrieved Document Context\n"
-                "Answer the user question using the retrieved excerpts below. "
-                "Cite the source filename and page number where available. "
+                "### Retrieved Document Context (ChromaDB)\n"
+                "Answer the user's document question using the retrieved excerpts below. "
+                "Cite the document filename and page number where available. "
                 "If the excerpts do not contain enough information for part of the question, "
-                "state that clearly rather than assuming facts from the document "
-                "(for time-sensitive facts prioritize Live Internet Search Results; "
-                "for personal user details use Global User Memory if available).\n\n"
+                "state that clearly rather than assuming facts from the document.\n\n"
                 f"{formatted}\n\n"
                 "### User Question\n"
             )
 
-        if has_live_web:
+        if has_live_web or allow_general_fallback:
             return (
                 "### Document Grounding Notice\n"
-                "Uploaded documents were checked, and no sufficiently relevant document excerpts "
-                "were retrieved for this current-information question. Do NOT claim the answer "
-                "comes from uploaded documents. Answer using the Live Internet Search Results "
-                "(and Global User Memory for personal context if relevant).\n\n"
-                "### User Question\n"
-            )
-
-        if has_global_memory:
-            return (
-                "### Document Grounding Notice\n"
-                "Uploaded documents were checked, and no sufficiently relevant document excerpts "
-                "were retrieved for this question. Do NOT claim the answer comes from uploaded documents. "
-                "Use the Global User Memory and Relevant Historical Conversations in the system context "
-                "if they answer the question.\n\n"
-                "### User Question\n"
-            )
-
-        if allow_general_fallback:
-            return (
-                "### Document Grounding Notice\n"
-                "A document knowledge base is loaded, but no sufficiently relevant excerpts "
-                "were retrieved for this question. Explicitly tell the user that the uploaded "
-                "documents do not contain enough relevant information. Only after stating that, "
-                "you may provide a general-knowledge answer clearly labeled as "
-                "'[General Knowledge - Not from uploaded documents]'.\n\n"
+                "The uploaded documents were searched in ChromaDB, and no matching excerpts were found "
+                "for that part of the question. State clearly that the uploaded document does not "
+                "contain that information, and answer any remaining parts using verified live search "
+                "results or clearly labeled general knowledge.\n\n"
                 "### User Question\n"
             )
 
         return (
             "### Document Grounding Notice\n"
-            "A document knowledge base is loaded, but no sufficiently relevant excerpts "
-            "were retrieved for this question. Do NOT claim the answer comes from the documents. "
-            "Clearly tell the user that the uploaded documents do not contain enough relevant "
-            "information to answer this question.\n\n"
+            "The uploaded documents were searched in ChromaDB, and no relevant excerpts were found "
+            "to answer this question. Clearly inform the user that the requested information is not "
+            "available in the uploaded document.\n\n"
             "### User Question\n"
         )
 
@@ -346,14 +340,27 @@ class RAGEngine:
         global_memory_top_k: int = 6,
         global_history_top_k: int = 4,
         web_response: WebSearchResponse | None = None,
+        url_read_response: UrlReadResponse | None = None,
+        route_decision: QueryRouteDecision | None = None,
     ) -> PreparedChatRequest:
-        """Retrieve global memory + cross-chat history + RAG + web search within budget."""
+        """Assemble routed context (Memory + selective RAG + Web/URL + Formatting) within token budget."""
         clean_query = (user_query or "").strip()
+        rag_requested = True if route_decision is None else bool(route_decision.use_rag)
+        retrieval_query = (
+            route_decision.effective_query
+            if (route_decision is not None and route_decision.effective_query)
+            else clean_query
+        )
 
+        # Retrieve global user memory only when helpful (skip for pure isolated arithmetic)
         global_ctx: GlobalMemoryContext | None = None
-        if global_memory_manager is not None:
+        skip_global_memory = (
+            route_decision is not None
+            and route_decision.category == "Mathematical Questions"
+        )
+        if global_memory_manager is not None and not skip_global_memory:
             global_ctx = global_memory_manager.retrieve_global_context(
-                query=clean_query,
+                query=retrieval_query,
                 active_conversation_id=active_conversation_id,
                 user_id=user_id,
                 memory_top_k=global_memory_top_k,
@@ -362,19 +369,29 @@ class RAGEngine:
             )
 
         has_global_memory = bool(
-            global_ctx
-            and (global_ctx.user_memories or global_ctx.historical_turns)
+            global_ctx and (global_ctx.user_memories or global_ctx.historical_turns)
         )
         has_live_web = bool(web_response is not None)
 
-        retrieval = self.retrieve(
-            query=clean_query,
-            top_k=top_k,
-            min_score=min_score,
-            status_callback=status_callback,
-        )
+        # Selective ChromaDB RAG retrieval: only run when route_decision requires RAG
+        if rag_requested:
+            retrieval = self.retrieve(
+                query=retrieval_query,
+                top_k=top_k,
+                min_score=min_score,
+                status_callback=status_callback,
+            )
+        else:
+            retrieval = RetrievalResult(
+                has_knowledge_base=self.has_documents,
+                has_relevant_context=False,
+                chunks=[],
+                formatted_context="",
+                sources=[],
+                best_score=None,
+                rag_skipped=True,
+            )
 
-        # Keep clean conversation turns free of accumulated RAG blobs.
         clean_history = [
             {"role": str(m["role"]), "content": str(m["content"])}
             for m in chat_history
@@ -389,21 +406,30 @@ class RAGEngine:
         rag_prefix = self._build_rag_prefix(
             retrieval_result=retrieval,
             selected_chunks=selected_chunks,
+            rag_requested=rag_requested,
             allow_general_fallback=allow_general_fallback,
-            has_global_memory=has_global_memory,
             has_live_web=has_live_web,
         )
 
-        # Build prioritized system prompt candidates so global memory & web results fit budget.
+        formatting_block = (
+            route_decision.formatting_instruction
+            if (route_decision is not None and route_decision.formatting_instruction)
+            else ""
+        )
         global_mem_text = global_ctx.formatted_global_memory if global_ctx else ""
         global_hist_text = global_ctx.formatted_historical_turns if global_ctx else ""
         web_text = (
             format_live_web_prompt_section(
                 web_response,
-                max_results_in_prompt=8,
-                max_raw_chars_per_source=700,
+                max_results_in_prompt=6,
+                max_raw_chars_per_source=550,
             )
             if web_response is not None
+            else ""
+        )
+        url_text = (
+            format_url_prompt_section(url_read_response, max_chars=12000)
+            if url_read_response is not None
             else ""
         )
 
@@ -411,7 +437,12 @@ class RAGEngine:
             return "\n\n".join(p.strip() for p in parts if p and p.strip())
 
         effective_system_prompt = _join_sections(
-            system_prompt, global_mem_text, global_hist_text, web_text
+            system_prompt,
+            formatting_block,
+            global_mem_text,
+            global_hist_text,
+            web_text,
+            url_text,
         )
         used_global_memories = len(global_ctx.user_memories) if global_ctx else 0
         used_historical_turns = len(global_ctx.historical_turns) if global_ctx else 0
@@ -428,17 +459,22 @@ class RAGEngine:
             use_tiktoken=use_tiktoken,
         )
 
-        # If web results with raw excerpts push a smaller context window over budget,
-        # compact raw excerpts / source count cleanly before trimming global memory.
+        # Compact web content if needed on smaller manual context windows
         if not trim_result.can_send and web_response is not None:
-            for max_res, max_raw in ((5, 300), (3, 0), (2, 0)):
+            for max_res, max_raw, max_tot in ((4, 250, 3500), (3, 0, 2000), (2, 0, 1200)):
                 compact_web = format_live_web_prompt_section(
                     web_response,
                     max_results_in_prompt=max_res,
                     max_raw_chars_per_source=max_raw,
+                    max_total_chars=max_tot,
                 )
                 candidate_sys = _join_sections(
-                    system_prompt, global_mem_text, global_hist_text, compact_web
+                    system_prompt,
+                    formatting_block,
+                    global_mem_text,
+                    global_hist_text,
+                    compact_web,
+                    url_text,
                 )
                 candidate_trim = trim_conversation(
                     messages=raw_messages,
@@ -457,10 +493,43 @@ class RAGEngine:
                 if trim_result.can_send:
                     break
 
-        # If global memory + historical turns didn't fit together on a tight budget,
-        # degrade gracefully: keep global user memory + web results first, then raw system prompt.
+        # Compact URL content if needed
+        if not trim_result.can_send and url_read_response is not None:
+            for max_url_chars in (6000, 3000, 1500):
+                compact_url = format_url_prompt_section(
+                    url_read_response,
+                    max_chars=max_url_chars,
+                )
+                candidate_sys = _join_sections(
+                    system_prompt,
+                    formatting_block,
+                    global_mem_text,
+                    global_hist_text,
+                    web_text,
+                    compact_url,
+                )
+                candidate_trim = trim_conversation(
+                    messages=raw_messages,
+                    system_prompt=candidate_sys,
+                    model_context_limit=model_context_limit,
+                    reserved_output_tokens=reserved_output_tokens,
+                    safety_margin=safety_margin,
+                    rag_context=rag_prefix,
+                    model=model,
+                    encoder=encoder,
+                    use_tiktoken=use_tiktoken,
+                )
+                url_text = compact_url
+                effective_system_prompt = candidate_sys
+                trim_result = candidate_trim
+                if trim_result.can_send:
+                    break
+
+        # Degrade cross-chat turns / global memories gracefully on tight budgets
         if not trim_result.can_send and global_hist_text:
-            candidate_sys = _join_sections(system_prompt, global_mem_text, web_text)
+            candidate_sys = _join_sections(
+                system_prompt, formatting_block, global_mem_text, web_text, url_text
+            )
             candidate_trim = trim_conversation(
                 messages=raw_messages,
                 system_prompt=candidate_sys,
@@ -478,7 +547,9 @@ class RAGEngine:
                 used_historical_turns = 0
 
         if not trim_result.can_send and global_mem_text and not selected_chunks:
-            candidate_sys = _join_sections(system_prompt, web_text)
+            candidate_sys = _join_sections(
+                system_prompt, formatting_block, web_text, url_text
+            )
             candidate_trim = trim_conversation(
                 messages=raw_messages,
                 system_prompt=candidate_sys,
@@ -496,7 +567,7 @@ class RAGEngine:
                 used_global_memories = 0
                 used_historical_turns = 0
 
-        # If still over budget after trimming all old turns, reduce retrieved chunks cleanly.
+        # Reduce retrieved ChromaDB chunks if still over budget
         while not trim_result.can_send and selected_chunks:
             if len(selected_chunks) > 1:
                 selected_chunks.pop()
@@ -517,8 +588,8 @@ class RAGEngine:
             rag_prefix = self._build_rag_prefix(
                 retrieval_result=retrieval,
                 selected_chunks=selected_chunks,
+                rag_requested=rag_requested,
                 allow_general_fallback=allow_general_fallback,
-                has_global_memory=has_global_memory,
                 has_live_web=has_live_web,
             )
             trim_result = trim_conversation(
@@ -533,8 +604,6 @@ class RAGEngine:
                 use_tiktoken=use_tiktoken,
             )
 
-        # If a grounding notice without chunks still overflows an extremely tight budget,
-        # drop the notice only if raw query itself fits; otherwise reject cleanly.
         if not trim_result.can_send and rag_prefix:
             trim_without_rag = trim_conversation(
                 messages=raw_messages,
@@ -567,9 +636,7 @@ class RAGEngine:
                 historical_turns_used=used_historical_turns,
             )
 
-        # Long-conversation memory: if older turns were trimmed out of the verbatim window,
-        # inject persisted summary + relevant recalled earlier turns from this conversation
-        # while strictly respecting the same input token budget.
+        # Long-conversation memory: recall relevant trimmed turns + summary within budget
         trimmed_messages: list[dict[str, str]] = []
         recalled_earlier: list[dict[str, str]] = []
         memory_context_used = has_global_memory
@@ -577,7 +644,7 @@ class RAGEngine:
         if trim_result.removed_messages_count > 0 and clean_history:
             trimmed_messages = clean_history[: trim_result.removed_messages_count]
             recalled_earlier = retrieve_relevant_earlier_messages(
-                query=clean_query,
+                query=retrieval_query,
                 trimmed_messages=trimmed_messages,
                 top_k=memory_top_k,
             )
@@ -634,13 +701,11 @@ class RAGEngine:
                     memory_context_used = True
                     break
 
-        # Inject the grounded prompt into the latest user message of final_messages only.
         final_messages = [dict(m) for m in trim_result.final_messages]
         grounded_content = f"{rag_prefix}{clean_query}" if rag_prefix else clean_query
         if final_messages and final_messages[-1]["role"] == "user":
             final_messages[-1]["content"] = grounded_content
 
-        # Recalculate exact total tokens on the actual sendable payload to guarantee budget safety.
         non_system_final = [m for m in final_messages if m["role"] != "system"]
         exact_check = count_total_tokens(
             messages=non_system_final,
@@ -692,6 +757,7 @@ class RAGEngine:
             if selected_chunks
             else [],
             best_score=retrieval.best_score,
+            rag_skipped=retrieval.rag_skipped,
         )
 
         extra_warnings = []

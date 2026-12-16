@@ -1,26 +1,21 @@
-"""FAISS vector store wrapper for chunk embeddings and source metadata."""
+"""ChromaDB vector store wrapper for persistent document chunks and similarity retrieval."""
 
 from __future__ import annotations
 
-import json
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+import chromadb
 import numpy as np
+from chromadb.config import Settings
 
 from text_chunker import TextChunk
 
 
-def _get_faiss() -> Any:
-    """Import faiss lazily so module import remains fast and DLL-safe."""
-    import faiss
-
-    return faiss
-
-
 class VectorStoreError(RuntimeError):
-    """Raised when FAISS indexing or search fails."""
+    """Raised when ChromaDB indexing or similarity search fails."""
 
 
 @dataclass(frozen=True)
@@ -32,36 +27,82 @@ class RetrievedChunk:
     metadata: dict[str, Any]
 
 
-class FaissVectorStore:
-    """Session-local FAISS IndexFlatIP vector store with metadata tracking."""
+def _sanitize_metadata_for_chroma(metadata: dict[str, Any]) -> dict[str, str | int | float | bool]:
+    """Convert chunk metadata into ChromaDB-supported scalar types (no None values)."""
+    clean: dict[str, str | int | float | bool] = {}
+    for key, val in (metadata or {}).items():
+        if val is None:
+            continue
+        if isinstance(val, (str, int, float, bool)):
+            clean[str(key)] = val
+        else:
+            clean[str(key)] = str(val)
+    if "source" not in clean:
+        clean["source"] = "Unknown document"
+    return clean
 
-    def __init__(self) -> None:
-        self._index: Any | None = None
-        self._dimension: int | None = None
-        self._chunks: list[TextChunk] = []
+
+class ChromaVectorStore:
+    """ChromaDB vector store supporting both persistent collections and ephemeral in-memory stores."""
+
+    def __init__(
+        self,
+        collection_name: str | None = None,
+        persist_directory: str | Path | None = None,
+    ) -> None:
+        self._persist_directory = (
+            Path(persist_directory) if persist_directory is not None else None
+        )
+        if self._persist_directory is not None:
+            self._persist_directory.mkdir(parents=True, exist_ok=True)
+            self._client = chromadb.PersistentClient(
+                path=str(self._persist_directory),
+                settings=Settings(anonymized_telemetry=False),
+            )
+            self._collection_name = (collection_name or "rag_documents").strip()
+        else:
+            self._client = chromadb.EphemeralClient(
+                settings=Settings(anonymized_telemetry=False),
+            )
+            self._collection_name = (
+                collection_name or f"ephemeral_{uuid.uuid4().hex[:12]}"
+            ).strip()
+
+        self._collection = self._get_or_create_collection()
+
+    def _get_or_create_collection(self) -> Any:
+        return self._client.get_or_create_collection(
+            name=self._collection_name,
+            metadata={"hnsw:space": "cosine"},
+        )
 
     @property
     def total_chunks(self) -> int:
-        """Return total number of indexed chunks."""
-        return len(self._chunks)
+        """Return total number of indexed chunks in the ChromaDB collection."""
+        try:
+            return int(self._collection.count())
+        except Exception:
+            return 0
 
     @property
     def is_empty(self) -> bool:
-        """Return True when no chunks are indexed."""
-        return self._index is None or len(self._chunks) == 0
+        """Return True when the ChromaDB collection has zero chunks."""
+        return self.total_chunks == 0
 
     def clear(self) -> None:
-        """Remove all vectors and chunk metadata from the store."""
-        self._index = None
-        self._dimension = None
-        self._chunks = []
+        """Delete and recreate the ChromaDB collection cleanly."""
+        try:
+            self._client.delete_collection(name=self._collection_name)
+        except Exception:
+            pass
+        self._collection = self._get_or_create_collection()
 
     def add_chunks(
         self,
         chunks: Sequence[TextChunk],
         embeddings: np.ndarray,
     ) -> int:
-        """Add document chunks and their normalized embeddings to the FAISS index."""
+        """Add document chunks and precomputed embeddings to the ChromaDB collection."""
         chunk_list = list(chunks)
         if not chunk_list:
             return 0
@@ -75,24 +116,31 @@ class FaissVectorStore:
                 f"Mismatch between chunk count ({len(chunk_list)}) and embedding rows ({vectors.shape[0]})."
             )
 
-        dim = int(vectors.shape[1])
-        if dim <= 0:
+        if int(vectors.shape[1]) <= 0:
             raise VectorStoreError("Embedding dimension must be positive.")
 
-        if self._index is None:
-            faiss = _get_faiss()
-            self._dimension = dim
-            self._index = faiss.IndexFlatIP(dim)
-        elif self._dimension != dim:
-            raise VectorStoreError(
-                f"Embedding dimension mismatch: expected {self._dimension}, got {dim}."
-            )
+        ids: list[str] = []
+        documents: list[str] = []
+        metadatas: list[dict[str, str | int | float | bool]] = []
+        embedding_rows: list[list[float]] = []
+
+        for idx, (chunk, vec) in enumerate(zip(chunk_list, vectors)):
+            ids.append(f"chunk_{uuid.uuid4().hex}_{idx}")
+            documents.append(str(chunk.text))
+            metadatas.append(_sanitize_metadata_for_chroma(dict(chunk.metadata)))
+            embedding_rows.append([float(v) for v in vec])
 
         try:
-            self._index.add(np.ascontiguousarray(vectors, dtype=np.float32))
-            self._chunks.extend(chunk_list)
+            self._collection.add(
+                ids=ids,
+                documents=documents,
+                embeddings=embedding_rows,
+                metadatas=metadatas,
+            )
         except Exception as exc:
-            raise VectorStoreError(f"Failed to add vectors to FAISS index: {exc}") from exc
+            raise VectorStoreError(
+                f"Failed to add document chunks to ChromaDB: {exc}"
+            ) from exc
 
         return len(chunk_list)
 
@@ -102,86 +150,64 @@ class FaissVectorStore:
         top_k: int = 4,
         min_score: float | None = None,
     ) -> list[RetrievedChunk]:
-        """Search for the top-k most similar chunks. Handles empty index safely."""
-        if self.is_empty or top_k <= 0:
+        """Search the ChromaDB collection for top-k most similar chunks."""
+        total = self.total_chunks
+        if total == 0 or top_k <= 0:
             return []
 
         query_vec = np.asarray(query_embedding, dtype=np.float32)
-        if query_vec.ndim == 1:
-            query_vec = query_vec.reshape(1, -1)
+        if query_vec.ndim == 2:
+            query_vec = query_vec[0]
 
-        if self._dimension is not None and query_vec.shape[1] != self._dimension:
-            raise VectorStoreError(
-                f"Query embedding dimension ({query_vec.shape[1]}) does not match "
-                f"index dimension ({self._dimension})."
-            )
-
-        k = min(int(top_k), len(self._chunks))
+        n_results = min(int(top_k), total)
         try:
-            scores, indices = self._index.search(
-                np.ascontiguousarray(query_vec, dtype=np.float32),
-                k,
+            raw = self._collection.query(
+                query_embeddings=[[float(v) for v in query_vec]],
+                n_results=n_results,
+                include=["documents", "metadatas", "distances"],
             )
         except Exception as exc:
-            raise VectorStoreError(f"FAISS similarity search failed: {exc}") from exc
+            raise VectorStoreError(f"ChromaDB similarity search failed: {exc}") from exc
+
+        docs_list = (raw.get("documents") or [[]])[0]
+        metas_list = (raw.get("metadatas") or [[]])[0]
+        dists_list = (raw.get("distances") or [[]])[0]
 
         results: list[RetrievedChunk] = []
-        for score, idx in zip(scores[0], indices[0]):
-            if idx < 0 or idx >= len(self._chunks):
+        for doc_text, meta, dist in zip(docs_list, metas_list, dists_list):
+            # ChromaDB cosine space returns distance = 1 - cosine_similarity.
+            similarity = float(1.0 - float(dist))
+            if min_score is not None and similarity < min_score:
                 continue
-            numeric_score = float(score)
-            if min_score is not None and numeric_score < min_score:
-                continue
-            chunk = self._chunks[idx]
+            clean_meta = dict(meta or {})
+            if "page" not in clean_meta:
+                clean_meta["page"] = None
             results.append(
                 RetrievedChunk(
-                    text=chunk.text,
-                    score=numeric_score,
-                    metadata=dict(chunk.metadata),
+                    text=str(doc_text or ""),
+                    score=similarity,
+                    metadata=clean_meta,
                 )
             )
+
+        results.sort(key=lambda item: item.score, reverse=True)
         return results
 
     def get_document_stats(self) -> dict[str, int]:
         """Return a mapping of source filename -> number of indexed chunks."""
-        counts: dict[str, int] = {}
-        for chunk in self._chunks:
-            source = str(chunk.metadata.get("source", "Unknown document"))
-            counts[source] = counts.get(source, 0) + 1
-        return counts
+        if self.is_empty:
+            return {}
+        try:
+            records = self._collection.get(include=["metadatas"])
+            metadatas = records.get("metadatas") or []
+            counts: dict[str, int] = {}
+            for meta in metadatas:
+                source = str((meta or {}).get("source", "Unknown document"))
+                counts[source] = counts.get(source, 0) + 1
+            return counts
+        except Exception:
+            return {}
 
-    def save(self, directory: str | Path) -> None:
-        """Persist FAISS index and chunk metadata to a local directory."""
-        if self.is_empty or self._index is None:
-            return
-        faiss = _get_faiss()
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        faiss.write_index(self._index, str(target / "index.faiss"))
-        payload = [
-            {"text": chunk.text, "metadata": chunk.metadata}
-            for chunk in self._chunks
-        ]
-        (target / "chunks.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
 
-    def load(self, directory: str | Path) -> bool:
-        """Load a previously saved FAISS index and chunk metadata if present."""
-        target = Path(directory)
-        index_path = target / "index.faiss"
-        chunks_path = target / "chunks.json"
-        if not index_path.is_file() or not chunks_path.is_file():
-            return False
-
-        faiss = _get_faiss()
-        index = faiss.read_index(str(index_path))
-        raw_chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
-        self._index = index
-        self._dimension = index.d
-        self._chunks = [
-            TextChunk(text=item["text"], metadata=item["metadata"])
-            for item in raw_chunks
-        ]
-        return True
+# Backward-compatible alias used by GlobalMemoryManager in conversation_memory.py
+FaissVectorStore = ChromaVectorStore
